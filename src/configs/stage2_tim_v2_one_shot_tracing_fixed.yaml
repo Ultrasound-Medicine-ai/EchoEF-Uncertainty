@@ -1,0 +1,199 @@
+experiment:
+  run_name: stage2_tim_v2_one_shot_from_stage1_4p34
+  output_root: outputs
+  seed: 3407
+
+data:
+  # EchoNet-Dynamic paths. If your dataset is not under /mnt/tim/data, only change these 3 lines.
+  filelist_csv: /mnt/tim/data/EchoNet-Dynamic/FileList.csv
+  video_dir: /mnt/tim/data/EchoNet-Dynamic/Videos
+  volume_tracings_csv: /mnt/tim/data/EchoNet-Dynamic/VolumeTracings.csv
+  drop_missing_tracing: true
+
+  # Stage2 uses 64-frame clips, aligned with your Stage1 64f checkpoint.
+  num_frames: 64
+  seq_len: 64
+  max_seq_len: 64
+  image_size: 112
+  normalization: kinetics
+
+  # TRAIN sampling keeps ED/ES frames whenever possible; VAL/TEST uses uniform/multiclip in dataset code.
+  sampling_mode: mixed_cycle_random
+  force_include_ed_es: true
+  eval_num_clips: 5
+  return_tracing_masks: true
+
+  skip_invalid_volume: true
+  swap_if_reversed: false
+  balanced_ef_sampler: false
+  batch_size: 4
+  num_workers: 8
+  debug: false
+  debug_train_samples: 64
+  debug_val_samples: 64
+
+  # TRAIN-only repeated temporal sampling for low/borderline EF videos.
+  # It does not duplicate files; repeated samples are re-sampled clips from the same video.
+  lowef_temporal_augmentation:
+    enabled: true
+    shuffle: true
+    low_ef_threshold: 40.0
+    mid_ef_threshold: 50.0
+    low_ef_num_clips: 2
+    mid_ef_num_clips: 1
+    preserved_num_clips: 1
+
+model:
+  # Stage1 EF-adapted checkpoint. This initializes the R(2+1)D backbone.
+  pretrained_backbone_path: /mnt/tim/outputs/stage1_ef_adapt_v2_multibest_64f.4.2/checkpoints/best.pt
+
+  use_pretrained_r2plus1d: false
+  freeze_backbone: false
+  use_conv_adapter: true
+  in_channels: 256
+
+  # Partial freezing: keep low-level video features stable, allow layer3/adapter/head to adapt to EDV/ESV.
+  freeze_stem: true
+  freeze_layer1: true
+  freeze_layer2: true
+  freeze_layer3: false
+
+  token_dim: 256
+  transformer_layers: 1
+  transformer_heads: 4
+  dropout: 0.1
+
+  use_lora: true
+  lora_rank: 8
+
+  # Cardiac phase-aware attention.
+  use_phase_encoding: false
+  phase_attention_mode: bias
+  phase_bias_init: 2.0
+  phase_bias_learnable: true
+  phase_qk_gate_init: 0.05
+
+  # One-shot TIM v2 measurement head.
+  decoder_type: hybrid
+  use_hybrid_gate: true
+  soft_extrema_tau: 0.2
+  soft_extrema_lambda_phase: 1.0
+  soft_extrema_lambda_prior: 0.5
+
+  # New v2 modules.
+  spatial_pool_size: 2
+  enable_self_localization: true
+  phase_selection_tau: 0.8
+  phase_local_window: 3
+  localization_gate_init_bias: -1.5
+
+train:
+  epochs: 300
+  batch_size: 4
+  grad_accum_steps: 1
+  mixed_precision: true
+
+  # Separate LR: head learns faster; backbone adapts slowly.
+  learning_rate: 0.0002
+  lr_head: 0.0002
+  lr_backbone: 0.00002
+  weight_decay: 0.0001
+  grad_clip: 1.0
+
+  scheduler: warmup_cosine
+  warmup_epochs: 10
+  min_lr_ratio: 0.05
+
+  log_every: 20
+  save_every: 0
+
+  # Gradually remove GT phase input so late training matches VAL/TEST inference.
+  phase_curriculum:
+    enabled: true
+    gt_warmup_epochs: 50
+    dropout_ramp_epochs: 100
+    final_dropout_prob: 1.0
+
+  # Training-time soft ED/ES selection temperature; eval is fixed at model.phase_selection_tau=0.8.
+  phase_selection_temperature:
+    enabled: true
+    start: 2.0
+    end: 0.8
+    warmup_epochs: 50
+    ramp_epochs: 150
+
+  clinical_score_weights:
+    MAE_EF: 1.0
+    HFrEF_miss_rate: 10.0
+    borderline_to_normal_rate: 5.0
+    EF_lt_40_MAE: 0.5
+    EF_40_50_MAE: 0.3
+
+  lowef_score_weights:
+    EF_lt_40_MAE: 1.0
+    HFrEF_miss_rate: 10.0
+    borderline_to_normal_rate: 3.0
+    MAE_EF: 0.3
+
+loss:
+  label_smoothing: 0.03
+
+  # Main structured measurement losses.
+  edv_weight: 1.0
+  esv_weight: 1.5
+  sv_weight: 1.0
+  ef_weight: 1.0
+  aux_ef_weight: 0.2
+  bucket_ce_weight: 0.5
+  phase_ce_weight: 0.2
+
+  # Keep curve branch useful, but do not let it dominate.
+  curve_edv_weight: 0.15
+  curve_esv_weight: 0.15
+  curve_smooth_weight: 0.02
+  branch_consistency_weight: 0.02
+
+  # Physiological constraints.
+  physiology_order_weight: 0.1
+  physiology_margin: 1.0
+  relative_volume_weight: 0.1
+  log_volume_weight: 0.25
+  volume_ratio_weight: 0.8
+  lowef_ratio_extra_weight: 1.0
+  area_ratio_weight: 0.05
+  ef_range_weight: 0.02
+
+  # Self-localized ED/ES endpoint branch.
+  self_endpoint_weight: 0.25
+  phase_gate_weight: 0.05
+
+  # Late low-EF risk loss; small weight to avoid pulling normal EF downward.
+  lowef_asym_weight: 0.08
+  lowef_risk_start_epoch: 200
+  lowef_risk_ramp_epochs: 50
+  lowef_safe_upper: 39.0
+  preserved_safe_lower: 48.0
+
+  # Extra losses already supported by train script; keep low unless you deliberately tune them.
+  clinical_asymmetric_weight: 0.0
+  uncertainty_ef: 0.02
+
+  # Optional annealing. Keeps early training measurement-stable, then lets EF/ratio objectives matter more.
+  annealing:
+    enabled: true
+    switch_epoch: 40
+    ramp_epochs: 30
+    early:
+      edv_weight: 1.2
+      esv_weight: 1.6
+      sv_weight: 1.0
+      ef_weight: 0.6
+      volume_ratio_weight: 0.4
+      lowef_asym_weight: 0.0
+    late:
+      edv_weight: 1.0
+      esv_weight: 1.5
+      sv_weight: 1.0
+      ef_weight: 1.0
+      volume_ratio_weight: 0.8
+      lowef_asym_weight: 0.08
